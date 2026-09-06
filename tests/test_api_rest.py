@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from starlette.testclient import TestClient
 
 from tests._helpers import build_test_app, build_test_context
@@ -352,17 +353,46 @@ async def test_audio_play_bad_source_is_400() -> None:
 # --- devices & history ---------------------------------------------------
 
 
-async def test_devices_endpoints() -> None:
+async def test_devices_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Discovery does a real LAN broadcast with a multi-second timeout
+    # (docs/11-config-and-onboarding.md) — stub it so this test is fast and
+    # deterministic regardless of what's actually on the network it runs on.
+    from openrestore.drivers.light.lifx import LifxDiscovery
+
+    async def _no_lights(timeout_s: float = 5.0) -> list[object]:
+        return []
+
+    monkeypatch.setattr(LifxDiscovery, "discover", _no_lights)
+
     ctx, _clock = await build_test_context()
     app = build_test_app(ctx)
     with TestClient(app) as client:
         lights = client.get("/api/devices/lights")
         assert lights.status_code == 200
         assert lights.json()["configured"][0]["id"] == ctx.light.id
+        assert lights.json()["discovered"] == []  # nothing discovered yet — no scan has run
 
         discover = client.post("/api/devices/lights/discover")
         assert discover.status_code == 200
         assert discover.json()["discovered"] == []
+
+        # GET now serves the (still-empty) cached result without re-scanning.
+        lights_again = client.get("/api/devices/lights")
+        assert lights_again.json()["discovered"] == []
+
+        import openrestore.drivers.light.lifx as lifx_module
+
+        identified: list[tuple[str, str]] = []
+
+        async def _fake_identify(mac: str, ip: str) -> None:
+            identified.append((mac, ip))
+
+        monkeypatch.setattr(lifx_module, "identify", _fake_identify)
+        identify = client.post(
+            "/api/devices/lights/identify", json={"id": "d0:73:d5:00:01:02", "address": "10.0.0.5"}
+        )
+        assert identify.status_code == 200
+        assert identified == [("d0:73:d5:00:01:02", "10.0.0.5")]
 
         audio_devices = client.get("/api/devices/audio")
         assert audio_devices.status_code == 200

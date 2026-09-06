@@ -9,6 +9,7 @@ transports can translate failures the same way.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, time
@@ -218,10 +219,38 @@ async def audio_test_tone(ctx: AppContext) -> None:
 
 
 async def discover_lights(ctx: AppContext) -> list[dict[str, Any]]:
-    """No `LightDiscovery` implementation exists yet (task 09's LIFX driver
-    is where one would live) — always an empty result for now, which is
-    still the correct answer for a mock-only setup."""
-    return []
+    """Fans out to every `LightDiscovery` implementation concurrently
+    (docs/11-config-and-onboarding.md "Discovery"). Only LIFX exists today;
+    adding Hue/WiZ/etc later is appending to `_discoverers`, no other
+    change (docs/00-overview.md rule 1). Caches the result on `ctx` so a
+    plain `GET /api/devices/lights` stays cheap instead of re-scanning."""
+    # Imported lazily so a mock-only run never touches a real socket
+    # (docs/00-overview.md rule 3).
+    from openrestore.drivers.light.lifx import LifxDiscovery
+
+    _discoverers = [LifxDiscovery]
+    results = await asyncio.gather(
+        *(d.discover() for d in _discoverers), return_exceptions=True
+    )
+    found: list[dict[str, Any]] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            continue
+        found.extend({"id": ref.id, "address": ref.address, "name": ref.name} for ref in result)
+    ctx.discovered_lights = found
+    return found
+
+
+async def identify_light(ctx: AppContext, light_id: str, address: str) -> None:
+    """Blinks a discovered-but-not-yet-configured bulb so a user can tell
+    which physical fixture `light_id` refers to (docs/11's "[Identify]
+    button that blinks it")."""
+    from openrestore.drivers.light.lifx import identify as lifx_identify
+
+    try:
+        await lifx_identify(light_id, address)
+    except DeviceUnreachable as exc:
+        raise Unavailable(str(exc)) from exc
 
 
 # --- WebSocket action dispatch -----------------------------------------

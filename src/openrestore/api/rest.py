@@ -390,7 +390,9 @@ async def list_light_devices(ctx: AppContext = Depends(get_context)) -> dict[str
         "configured": [
             {"id": ctx.light.id, "reachable": await ctx.light.is_reachable()}
         ],
-        "discovered": [jsonable_encoder(d) for d in await actions.discover_lights(ctx)],
+        # Last live scan's results (POST /discover triggers a fresh one) —
+        # a GET must stay cheap, not block on a multi-second LAN scan.
+        "discovered": [jsonable_encoder(d) for d in ctx.discovered_lights],
     }
 
 
@@ -401,6 +403,22 @@ async def discover_lights(request: Request, ctx: AppContext = Depends(get_contex
         return {"discovered": found}
 
     return await _with_idempotency(request, ctx, 200, _discover)
+
+
+class LightIdentifyIn(BaseModel):
+    id: str
+    address: str
+
+
+@router.post("/api/devices/lights/identify")
+async def identify_light(
+    body: LightIdentifyIn, request: Request, ctx: AppContext = Depends(get_context)
+) -> JSONResponse:
+    async def _identify() -> dict[str, Any]:
+        await actions.identify_light(ctx, body.id, body.address)
+        return {"identified": True}
+
+    return await _with_idempotency(request, ctx, 200, _identify)
 
 
 @router.get("/api/devices/audio")

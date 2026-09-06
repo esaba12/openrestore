@@ -97,6 +97,11 @@ class AppContext:
         # under a `FakeClock` (see `start()`'s docstring).
         self.background = background
         self.idempotency = IdempotencyStore()
+        # Populated by `POST /api/devices/lights/discover`'s live scan;
+        # `GET /api/devices/lights` reads this cache rather than re-scanning
+        # the LAN on every call (discovery has a multi-second timeout budget
+        # per docs/11-config-and-onboarding.md, and a GET should be cheap).
+        self.discovered_lights: list[dict[str, Any]] = []
         self._listeners: list[EventListener] = []
         self._sleep_timer_tasks: set[asyncio.Task[None]] = set()
         self._started = False

@@ -22,6 +22,8 @@ _DEFAULT_ROUTINES_DIR = _REPO_ROOT / "routines"
 class Config:
     mock_light: bool = False
     mock_audio: bool = False
+    lifx_mac: str | None = None
+    lifx_ip: str | None = None
     host: str = "0.0.0.0"
     port: int = 8080
     db: str = "openrestore.db"
@@ -48,22 +50,37 @@ async def _serve(config: Config) -> None:
     from openrestore.app import build_context, create_app
     from openrestore.core.clock import SystemClock
 
-    if not (config.mock_light and config.mock_audio):
-        # No real light or audio driver is wired into the CLI yet — the
-        # LIFX driver is task 09's. Refusing loudly here beats silently
-        # doing nothing.
-        raise SystemExit(
-            "openrestore serve currently requires both --mock-light and "
-            "--mock-audio; no real driver is wired into the CLI yet "
-            "(the LIFX driver is a later task)"
-        )
+    if not config.mock_audio:
+        # No real audio driver is wired into the CLI yet. Refusing loudly
+        # here beats silently doing nothing.
+        raise SystemExit("openrestore serve currently requires --mock-audio")
+    if not (config.mock_light or config.lifx_mac):
+        raise SystemExit("openrestore serve requires --mock-light or --lifx-mac")
 
     from openrestore.drivers.audio.mock import MockAudioOutput
-    from openrestore.drivers.light.mock import MockLight
+    from openrestore.drivers.light.base import Light
 
     clock = SystemClock()
-    light = MockLight(clock)
     audio = MockAudioOutput(clock)
+
+    if config.mock_light:
+        from openrestore.drivers.light.mock import MockLight
+
+        light: Light = MockLight(clock)
+    else:
+        assert config.lifx_mac is not None
+        from openrestore.drivers.light.lifx import LifxDiscovery, LifxLight
+
+        ip = config.lifx_ip
+        if ip is None:
+            refs = await LifxDiscovery.discover()
+            match = next((r for r in refs if r.id == config.lifx_mac), None)
+            if match is None:
+                raise SystemExit(
+                    f"no LIFX bulb with MAC {config.lifx_mac} answered discovery on this LAN"
+                )
+            ip = match.address
+        light = await LifxLight.create(config.lifx_mac, ip, clock)
 
     ctx = await build_context(
         clock=clock,
@@ -90,9 +107,12 @@ async def _serve(config: Config) -> None:
         loop.add_signal_handler(sig, stop.set)
 
     server_task = asyncio.ensure_future(server.serve())
-    await stop.wait()
-    server.should_exit = True
-    await server_task
+    try:
+        await stop.wait()
+        server.should_exit = True
+        await server_task
+    finally:
+        await light.close()
     logger.info("daemon.stopped")
 
 
@@ -105,6 +125,14 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_parser = subparsers.add_parser("serve", help="Run the openrestore daemon")
     serve_parser.add_argument("--mock-light", action="store_true")
     serve_parser.add_argument("--mock-audio", action="store_true")
+    serve_parser.add_argument(
+        "--lifx-mac", default=None, help="MAC of a LIFX bulb to bind to (e.g. d0:73:d5:xx:xx:xx)"
+    )
+    serve_parser.add_argument(
+        "--lifx-ip",
+        default=None,
+        help="Skip discovery and connect to this IP directly (still bound by --lifx-mac)",
+    )
     serve_parser.add_argument("--host", default="0.0.0.0")
     serve_parser.add_argument("--port", type=int, default=8080)
     serve_parser.add_argument("--db", default="openrestore.db")
@@ -125,6 +153,8 @@ def main(argv: list[str] | None = None) -> None:
         config = Config(
             mock_light=args.mock_light,
             mock_audio=args.mock_audio,
+            lifx_mac=args.lifx_mac,
+            lifx_ip=args.lifx_ip,
             host=args.host,
             port=args.port,
             db=args.db,
