@@ -21,10 +21,12 @@ from fastapi import FastAPI
 from openrestore.core.clock import Clock
 from openrestore.core.errors import ConfigError, RoutineError
 from openrestore.core.events import Event, EventBus, EventType
+from openrestore.core.preflight import run_preflight_checks
 from openrestore.core.routines import Routine, RoutineEngine, load_routine
 from openrestore.core.scheduler import Scheduler
 from openrestore.core.store import Store
 from openrestore.drivers.audio.base import AudioOutput
+from openrestore.drivers.buzzer.base import Buzzer
 from openrestore.drivers.light.base import Light
 
 logger = structlog.get_logger()
@@ -75,7 +77,9 @@ class AppContext:
         routine_engine: RoutineEngine,
         light: Light,
         audio: AudioOutput,
+        buzzer: Buzzer,
         routines_dir: Path,
+        data_dir: Path,
         tz: str = "UTC",
         clock_source: str = "system",
         bearer_token: str | None = None,
@@ -88,7 +92,9 @@ class AppContext:
         self.routine_engine = routine_engine
         self.light = light
         self.audio = audio
+        self.buzzer = buzzer
         self.routines_dir = routines_dir
+        self.data_dir = data_dir
         self.tz = tz
         self.clock_source = clock_source
         self.bearer_token = bearer_token
@@ -102,9 +108,25 @@ class AppContext:
         # the LAN on every call (discovery has a multi-second timeout budget
         # per docs/11-config-and-onboarding.md, and a GET should be cheap).
         self.discovered_lights: list[dict[str, Any]] = []
+        # docs/10-reliability.md `/api/health`'s `degraded_since`. Updated
+        # each time `GET /api/health` computes a status (see
+        # `note_health_status`) — there's no standing background health
+        # loop yet, so this only reflects what's been *observed* by a poll,
+        # not continuous monitoring. Flagged as a known gap.
+        self.degraded_since: datetime | None = None
         self._listeners: list[EventListener] = []
         self._sleep_timer_tasks: set[asyncio.Task[None]] = set()
         self._started = False
+
+    def note_health_status(self, status: str) -> None:
+        """Called by `GET /api/health` with the status it just computed —
+        tracks the moment a degraded/unsafe status was first observed, so
+        the response's `degraded_since` means something across repeated
+        polls instead of always being null or always being "now"."""
+        if status == "ok":
+            self.degraded_since = None
+        elif self.degraded_since is None:
+            self.degraded_since = self.clock.now()
 
     def add_event_listener(self, listener: EventListener) -> None:
         """Registered by the WebSocket layer (`api/ws.py`) to be notified of
@@ -174,6 +196,8 @@ class AppContext:
         await self.store.log_event(event, self.clock.now())
         if event.type == EventType.RAMP_START:
             await self._start_bound_routine(event)
+        elif event.type == EventType.PREFLIGHT_DUE:
+            await self._run_device_preflight(event)
         for listener in list(self._listeners):
             await listener(event)
 
@@ -205,10 +229,51 @@ class AppContext:
         if fire_at_raw is not None:
             trigger_at = datetime.fromisoformat(fire_at_raw)
 
+        alarm_id = event.payload.get("alarm_id")
+        local_date = event.payload.get("local_date")
         try:
-            await self.routine_engine.start_routine(routine, trigger_at=trigger_at)
+            await self.routine_engine.start_routine(
+                routine, trigger_at=trigger_at, alarm_id=alarm_id, local_date=local_date
+            )
         except RoutineError as exc:
             await self._report_preflight_failure(routine_id, str(exc))
+
+    async def _run_device_preflight(self, event: Event) -> None:
+        """docs/10-reliability.md "Preflight (T-5 minutes)": run the real
+        checks against this daemon's actual drivers, arm the routine
+        engine's fallback tier for this occurrence, and report
+        `preflight.failed` if anything is degraded — before the alarm, not
+        at it."""
+        alarm_id = event.payload["alarm_id"]
+        local_date = event.payload["local_date"]
+        result = await run_preflight_checks(
+            light=self.light,
+            audio=self.audio,
+            buzzer=self.buzzer,
+            clock_synced=self.scheduler.clock_synced,
+            data_dir=self.data_dir,
+        )
+        self.routine_engine.apply_preflight_result(alarm_id, local_date, result.tier)
+        if result.degraded:
+            logger.warning(
+                "preflight.degraded",
+                alarm_id=alarm_id,
+                local_date=local_date,
+                tier=result.tier,
+                reasons=result.reasons,
+            )
+            await self.event_bus.publish(
+                Event(
+                    type=EventType.PREFLIGHT_FAILED,
+                    payload={
+                        "alarm_id": alarm_id,
+                        "local_date": local_date,
+                        "routine_id": event.payload.get("routine_id"),
+                        "tier": result.tier,
+                        "reasons": list(result.reasons),
+                    },
+                )
+            )
 
     async def _report_preflight_failure(self, routine_id: str, reason: str) -> None:
         logger.error("routine.preflight_failed", routine_id=routine_id, reason=reason)
@@ -225,9 +290,11 @@ async def build_context(
     clock: Clock,
     light: Light,
     audio: AudioOutput,
+    buzzer: Buzzer,
     db_path: str | Path,
     routines_dir: Path,
     curves_dir: Path | None = None,
+    data_dir: Path | None = None,
     tz: str = "UTC",
     clock_source: str = "system",
     bearer_token: str | None = None,
@@ -243,7 +310,13 @@ async def build_context(
     event_bus = EventBus()
     scheduler = Scheduler(store, clock, event_bus, clock_synced=clock_synced)
     routine_engine = RoutineEngine(
-        light, audio, clock, event_bus, curves_dir=curves_dir or _curves_dir()
+        light,
+        audio,
+        clock,
+        event_bus,
+        curves_dir=curves_dir or _curves_dir(),
+        buzzer=buzzer,
+        store=store,
     )
     return AppContext(
         store=store,
@@ -253,12 +326,25 @@ async def build_context(
         routine_engine=routine_engine,
         light=light,
         audio=audio,
+        buzzer=buzzer,
         routines_dir=routines_dir,
+        data_dir=data_dir or _default_data_dir(db_path),
         tz=tz,
         clock_source=clock_source,
         bearer_token=bearer_token,
         background=background,
     )
+
+
+def _default_data_dir(db_path: str | Path) -> Path:
+    """Where preflight's disk-space check looks — the SQLite file's own
+    directory, since there's no separate configured data directory yet
+    (spec 11's `paths.data`, not built by this task's CLI wiring). `:memory:`
+    has no real directory; the current working directory is a harmless
+    stand-in for tests."""
+    if str(db_path) == ":memory:":
+        return Path.cwd()
+    return Path(db_path).resolve().parent
 
 
 def _curves_dir() -> Path:

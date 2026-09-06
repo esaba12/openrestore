@@ -24,6 +24,7 @@ from openrestore.api import actions
 from openrestore.api.auth import is_authorized
 from openrestore.app import AppContext
 from openrestore.core.errors import ConfigError
+from openrestore.core.health import build_health
 from openrestore.core.routines import load_routine, parse_routine_text
 from openrestore.core.state import build_state, state_to_dict
 
@@ -150,15 +151,23 @@ async def get_state(ctx: AppContext = Depends(get_context)) -> dict[str, Any]:
 
 @router.get("/api/health")
 async def get_health(ctx: AppContext = Depends(get_context)) -> dict[str, Any]:
-    """A minimal stand-in for the full health object docs/10-reliability.md
-    owns (out of scope for this task) — enough for a client to tell "ok" vs
-    "degraded" and why."""
-    return {
-        "status": ctx.scheduler.health,
-        "clock_synced": ctx.scheduler.clock_synced,
-        "light_reachable": await ctx.light.is_reachable(),
-        "audio_available": await ctx.audio.is_available(),
-    }
+    """The full shape from docs/10-reliability.md `/api/health`."""
+    next_events = await ctx.scheduler.next_events(limit=5)
+    next_alarm = next((e.at for e in next_events if e.kind == "alarm_fire"), None)
+    health = await build_health(
+        light=ctx.light,
+        audio=ctx.audio,
+        buzzer=ctx.buzzer,
+        clock_synced=ctx.scheduler.clock_synced,
+        clock_source=ctx.clock_source,
+        data_dir=ctx.data_dir,
+        next_alarm=next_alarm,
+    )
+    ctx.note_health_status(health["status"])
+    health["degraded_since"] = (
+        ctx.degraded_since.isoformat() if ctx.degraded_since is not None else None
+    )
+    return health
 
 
 # --- alarms ----------------------------------------------------------------

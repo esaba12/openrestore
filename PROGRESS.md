@@ -20,7 +20,31 @@ If a task goes badly: `git reset --hard HEAD`, then re-run with a note about wha
 
 ## Status
 
-**Task 09 code done; hardware verification still outstanding.** Next up: **task 10 — packaging & deploy** — but see the note below before treating task 09 as closed.
+**Task 10 (config/reliability/packaging) software done; hardware verification and a few spec-11 backend pieces still outstanding.** Also see the task 09 note below — its hardware checklist is still open too.
+
+Task 10 bundles three specs (11, 12, 10) and was scoped, with the user's sign-off, to everything buildable without the Pi/USB-dongle/DS3231 RTC this session lacked:
+
+**Built (see decisions log for the judgment calls):**
+- `core/config.py` — full `config.yaml` schema, `!env` secret tag, `defaults < file < environment < CLI` precedence, wired into `cli.py` (`--config`, defaulting to `/etc/openrestore/config.yaml`)
+- `drivers/buzzer/` — `Buzzer` protocol, `MockBuzzer`, `GpioBuzzer` (real GPIO via `gpiozero`, untested against real hardware)
+- `core/preflight.py` — the T-5min checks (clock/light/audio/buzzer/disk) and the fallback-tier decision, wired into `Scheduler` (new `PREFLIGHT_DUE` event) and `AppContext`
+- `core/routines.py` — the actual fallback chain: every light/audio call is tier-gated and downgrade-only (`full -> audio_only -> buzzer -> failed`), buzzer fires during `ALARM`, `path_used` self-heals onto the occurrence row every ALARM tick
+- `core/health.py` + `GET /api/health` — the full shape from docs/10, `degraded_since` tracked across polls
+- `core/systemd_notify.py` — real `sd_notify`/watchdog-ping support, since `deploy/openrestore.service`'s `Type=notify`/`WatchdogSec=30` don't do anything without it
+- `deploy/` — `install.sh`, `openrestore.service`, `Dockerfile`, `README.md` — written from spec, **not run against real hardware or a real multi-arch build**
+
+**Explicitly not built this pass** (see `deploy/README.md` and the decisions log):
+- The chaos suite, 100-power-cut test, and watchdog-hang test — need the physical Pi
+- `openrestore update` / rollback (symlink-swap) — `install.sh` reinstalls in place instead
+- The onboarding UI wizard, `/api/setup/reset`, and the 60s compressed sunrise-preview endpoint — spec 11's first-run flow beyond what discovery/identify/test-tone already cover (task 09, task 07)
+- A dedicated "morning-after" UI banner — `degraded_since` is exposed via `/api/health`, but nothing in the web UI (task 08) renders it yet
+- Read-only root / overlayfs — documented as a manual step in `deploy/README.md`, deliberately not scripted
+
+**When there's a Pi + dongle + RTC:** run `install.sh`, work through `docs/10-reliability.md`'s chaos suite and `docs/12-packaging-deployment.md`'s acceptance criteria, and update this section.
+
+---
+
+Task 09's own hardware checklist (LIFX bulb) is separately still open:
 
 No physical LIFX bulb was available this session. Per the task's own "Before writing any code" gate, the mandatory acceptance test in `docs/02-light-driver.md` Part A could not be run — `hardware/bulb-compatibility.md` is a filled-in *template*, not measurements. The driver (`src/openrestore/drivers/light/lifx.py`) was built and verified against a hand-written fake LIFX bulb speaking the real wire protocol over loopback UDP (`tests/test_light_lifx.py`) — real packet encoding, real asyncio sockets, real conformance suite — but four of task 09's five physical "Done when" items are unverified against actual hardware:
 - [ ] `hardware/bulb-compatibility.md` has real measured numbers
@@ -45,7 +69,9 @@ Before task 04: open `tools/sunrise-visualizer.html` and tune the CCT keyframes 
 | 07 | REST + WebSocket API | none | done |
 | 08 | Web UI | none | done |
 | 09 | LIFX driver | the bulb | code done; hardware verification pending |
-| 10 | Packaging + deploy | the Pi | ⬅ next |
+| 10 | Packaging + deploy | the Pi | software done; hardware verification pending |
+
+Nothing is queued after task 10 in `tasks/` — `docs/14-roadmap.md` v2/v3 (physical controls, Hue/zigbee2mqtt, MQTT bridge, ESP32 puck) is where new task files would come from next. ⬅ next: get a Pi and a LIFX bulb, or scope v2.
 
 ## Notes / decisions log
 
@@ -88,8 +114,20 @@ Append anything a future session needs that isn't obvious from the code or specs
 - **Task 09:** `cli.py`'s `serve` command now accepts `--lifx-mac` (+ optional `--lifx-ip` to skip discovery) as an alternative to `--mock-light`; `--mock-audio` is still required since no real audio driver is wired into the CLI (unrelated to this task, left alone as "don't build ahead").
 - **Task 09:** The web UI's `SettingsScreen` (task 08) was **not** touched — it lists discovered lights but has no identify button — since this task's brief doesn't mention the web UI and CLAUDE.md says not to build ahead of what a task names. The backend identify endpoint exists and is ready for whichever task wires up onboarding (11, most likely).
 
+- **Task 10:** `AudioOutput.engage_fallback()` (stubbed in task 06 for this task to wire up) ended up **not** called by anything — the buzzer is a standalone `Buzzer` driver instead, since it's a real GPIO device that has to work even when *audio itself* is the thing that's gone, not a method that makes sense to call on a dead `AudioOutput`. `engage_fallback()` is now dead code; flagging for a future cleanup pass rather than deleting it mid-task (it's still a documented Protocol method other drivers implement).
+- **Task 10:** Added `EventType.PREFLIGHT_DUE` (docs/07 updated) — same precedent as task 04's `RAMP_START`: docs/10's "T-5min before `alarm_fire`" needed its own scheduler-emitted trigger instant, distinct from `PREFLIGHT_FAILED` (the result). Lives in `Scheduler`, independent of `pre_roll_s`/`RAMP_START`'s timing.
+- **Task 10:** The fallback tier is **downgrade-only per run** (`core/preflight.py:worse_tier`) — once a device fails, the run stops trusting it even if it later reports reachable again, rather than flapping. Real detection happens two ways: preflight's proactive T-5min round-trip (`is_reachable()`/`is_available()`+`test_tone()`/buzzer `is_reachable()`), and a live safety net in `RoutineEngine` (`_guarded_light`/`_guarded_audio`) that catches `DeviceUnreachable` on every actual hardware call and downgrades then. The two can disagree in timing: on a shorter `pre_roll_s` than the 5-minute preflight lead, `RAMP_START` fires before `PREFLIGHT_DUE` — handled by `RoutineEngine._preflight_tiers`, a small stash `apply_preflight_result` writes to when there's no live run yet for that occurrence, and `start_routine` consults on entry.
+- **Task 10:** Discovered mid-build that gating every audio call (including escalation's `ramp_gain`) on tier and expecting a synchronous `DeviceUnreachable` **only works reliably for `play()`** — `MpvOutput.ramp_gain()`/`stop()` are fire-and-forget by design (docs/04: "the driver owns the timing... callers invoke it once and move on") and swallow `DeviceUnreachable` internally, logging rather than propagating. `_guarded_audio` still wraps every call for consistency and because `MockAudioOutput`/a future driver could raise from any of them, but in practice detection of a dead `MpvOutput` mid-ALARM will most reliably happen on the next `play()` (a re-fire after snooze, e.g.), not on an escalation ramp. Not fixed — `MpvOutput`'s fire-and-forget contract is task 06's deliberate design, not a bug — just flagging the interaction for whoever eventually tests this against real audio hardware.
+- **Task 10:** `SetLightPower`/`SetColor`-style "only send power on an actual transition" optimization from task 09 combined with task 10's tier-gating in a way worth noting: `_guarded_light`'s gate is `tier == FULL` only — once light has failed once, `RoutineEngine` never calls `self._light.apply()` again for the rest of that run (no periodic re-check), matching "no repeated failing calls every tick" but meaning a light that comes back mid-ramp is never rediscovered until the *next* alarm's preflight runs fresh.
+- **Task 10:** `path_used` is persisted with a self-healing pattern (`RoutineEngine._persist_path_used`, called every tick while `state == ALARM`) rather than written once at a specific moment — the occurrence row that column lives on is reserved by `Scheduler._fire_or_miss`, on an independent 15s-tick background loop from `RoutineEngine`'s own 5s tick, so a single write attempted exactly at ALARM-entry could race the row not existing yet. Repeating the (idempotent) `UPDATE` every ALARM tick means it eventually lands within one routine-engine tick of the row existing, at the cost of a few harmless no-op writes. `Store.reserve_occurrence` itself never sets `path_used` — the scheduler has no driver access and shouldn't need any.
+- **Task 10:** `core/preflight.py` and `core/health.py` both deliberately take driver instances and plain values as parameters rather than an `AppContext` — matches the existing `core/` vs `app.py` layering (core knows Protocols, `app.py` knows concrete wiring) and keeps both modules testable without building a whole app context.
+- **Task 10:** `/api/health`'s `power` (Pi-only `vcgencmd get_throttled`) and `puck` (spec 09, not built) checks report `ok: null` rather than `true` or `false` on every non-Pi host / until a puck exists — a deliberate third state for "not applicable here," distinct from a real failed check.
+- **Task 10:** `deploy/openrestore.service` specifies `Type=notify` + `WatchdogSec=30` verbatim from spec 12, which doesn't do anything unless the daemon actually speaks the sd_notify protocol — added `core/systemd_notify.py` (a bare Unix-datagram-socket client, no `systemd-python`/`sdnotify` dependency) and wired `READY=1` + a periodic `WATCHDOG=1` ping into `cli.py:_serve()` so the unit file isn't decorative. Both are no-ops when `$NOTIFY_SOCKET`/`$WATCHDOG_USEC` aren't set (every non-systemd run), verified against a real Unix datagram socket in `tests/test_systemd_notify.py` since there's no systemd in this sandbox to test against directly.
+- **Task 10:** Added `gpiozero` to `pyproject.toml` (user approved) for `GpioBuzzer` — pure Python, no compiler, lazily imported inside the driver per docs/00-overview.md rule 3. Also added `pydantic.mypy` to `[tool.mypy] plugins` (ships inside the already-installed `pydantic` package, no new dependency) — needed for `mypy --strict` to correctly type-check `core/config.py`'s `Field(alias=...)` fields (the GPIO `button.in_`/`in` reserved-word alias, docs/11's own schema).
+- **Task 10:** `install.sh` and the `Dockerfile` are written directly from spec 12's text and checked only for shell/Dockerfile syntax — there was no Pi to run `install.sh` against and no multi-arch builder available to actually build the image. Both are flagged in `deploy/README.md` as unverified. Read-only root / overlayfs setup is documented as a manual step rather than scripted, since getting an unattended overlay-toggle wrong on hardware nobody tested it against risks an unbootable device.
+
 ## When to buy hardware
 
 - **After task 03** — open `tools/sunrise-visualizer.html` in a browser, tune the curve.
 - **Still needed to close out task 09** — LIFX Color A19 (~$20). The driver code is written and passes its conformance suite against a fake bulb, but the acceptance test in `docs/02-light-driver.md` Part A and the hardware half of task 09's "Done when" checklist are still outstanding.
-- **Before task 10** — Raspberry Pi (~$40).
+- **Still needed to close out task 10** — Raspberry Pi Zero 2 W (~$15-20), a USB audio dongle, and a DS3231 RTC module (~$5-10 combined). `install.sh`/the systemd unit/the chaos suite all need the real device; the software side is done.

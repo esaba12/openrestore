@@ -17,6 +17,11 @@ class EventType(StrEnum):
     ALARM_FIRED = "alarm.fired"
     ALARM_MISSED = "alarm.missed"
     ALARM_SNOOZED = "alarm.snoozed"
+    # Not in docs/07-api-and-state.md's event list — added for task 10, same
+    # precedent as RAMP_START (task 04): the T-5min instant docs/10's
+    # preflight check needs to run at, distinct from PREFLIGHT_FAILED (the
+    # *result*, which docs/07 already lists). Flagging as a spec-07 addition.
+    PREFLIGHT_DUE = "preflight.due"
     PREFLIGHT_FAILED = "preflight.failed"
     DEVICE_UNREACHABLE = "device.unreachable"
     DEVICE_RECOVERED = "device.recovered"

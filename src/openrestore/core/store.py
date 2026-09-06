@@ -40,6 +40,9 @@ class OccurrenceRow:
     local_date: str
     fired_at: str | None
     outcome: str
+    # docs/10-reliability.md "Audit trail": 'full' | 'audio_only' | 'buzzer' |
+    # None (outcome wasn't 'fired', or predates migration 0002).
+    path_used: str | None = None
 
 
 class Store:
@@ -128,7 +131,7 @@ class Store:
 
     async def list_occurrences(self) -> list[OccurrenceRow]:
         cur = await self._conn.execute(
-            "SELECT alarm_id, local_date, fired_at, outcome FROM occurrences"
+            "SELECT alarm_id, local_date, fired_at, outcome, path_used FROM occurrences"
         )
         rows = await cur.fetchall()
         return [
@@ -137,12 +140,19 @@ class Store:
                 local_date=str(r["local_date"]),
                 fired_at=r["fired_at"],
                 outcome=str(r["outcome"]),
+                path_used=r["path_used"],
             )
             for r in rows
         ]
 
     async def reserve_occurrence(
-        self, alarm_id: str, local_date: str, *, outcome: str, fired_at: str | None
+        self,
+        alarm_id: str,
+        local_date: str,
+        *,
+        outcome: str,
+        fired_at: str | None,
+        path_used: str | None = None,
     ) -> bool:
         """Insert the `(alarm_id, local_date)` occurrence row if it doesn't
         already exist. Returns whether it was newly inserted.
@@ -154,12 +164,25 @@ class Store:
         the same tick can never double-fire.
         """
         cur = await self._conn.execute(
-            "INSERT INTO occurrences (alarm_id, local_date, fired_at, outcome) "
-            "VALUES (?, ?, ?, ?) ON CONFLICT (alarm_id, local_date) DO NOTHING",
-            (alarm_id, local_date, fired_at, outcome),
+            "INSERT INTO occurrences (alarm_id, local_date, fired_at, outcome, path_used) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (alarm_id, local_date) DO NOTHING",
+            (alarm_id, local_date, fired_at, outcome, path_used),
         )
         await self._conn.commit()
         return cur.rowcount == 1
+
+    async def update_occurrence_path_used(
+        self, alarm_id: str, local_date: str, path_used: str
+    ) -> None:
+        """A run's fallback tier can degrade *after* the occurrence row was
+        already reserved as `outcome='fired'` (e.g. the bulb dies 2 minutes
+        into the ALARM state) — this corrects the audit trail in place
+        rather than requiring the tier to be known up front."""
+        await self._conn.execute(
+            "UPDATE occurrences SET path_used = ? WHERE alarm_id = ? AND local_date = ?",
+            (path_used, alarm_id, local_date),
+        )
+        await self._conn.commit()
 
     # --- events ------------------------------------------------------------
 

@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -56,10 +57,13 @@ from pydantic import (
 
 from openrestore.core.clock import Clock
 from openrestore.core.curves import Curve, load_curve
-from openrestore.core.errors import ConfigError, RoutineError
+from openrestore.core.errors import ConfigError, DeviceUnreachable, RoutineError
 from openrestore.core.events import Event, EventBus, EventType
+from openrestore.core.preflight import AUDIO_ONLY, BUZZER, FAILED, FULL, FallbackTier, worse_tier
+from openrestore.core.store import Store
 from openrestore.core.sunrise import color_at, off_state
 from openrestore.drivers.audio.base import AudioOutput, AudioSource, parse_audio_source
+from openrestore.drivers.buzzer.base import Buzzer
 from openrestore.drivers.light.base import Light, LightState
 
 # --- duration parsing --------------------------------------------------
@@ -466,6 +470,15 @@ class RoutineRun:
     snooze_until: datetime | None = None
     alarm_entered_at: datetime | None = None
     escalated: bool = False
+    # Which of the alarm-scheduler's occurrences this run belongs to, if
+    # any (manual/test-triggered runs have neither) — needed to persist
+    # `path_used` on the right occurrence row as `fallback_tier` degrades.
+    alarm_id: str | None = None
+    local_date: str | None = None
+    # docs/10-reliability.md's failure chain: 'full' | 'audio_only' |
+    # 'buzzer' | 'failed'. Downgrade-only for the lifetime of a run — see
+    # `core/preflight.py:worse_tier`.
+    fallback_tier: FallbackTier = FULL
 
 
 _SILENT_FLOOR_DB = -60.0
@@ -500,6 +513,8 @@ class RoutineEngine:
         *,
         curves_dir: Path,
         tick_s: float = 5.0,
+        buzzer: Buzzer | None = None,
+        store: Store | None = None,
     ) -> None:
         self._light = light
         self._audio = audio
@@ -507,6 +522,11 @@ class RoutineEngine:
         self._event_bus = event_bus
         self._curves_dir = curves_dir
         self._tick_s = tick_s
+        # Both optional and defaulted so every pre-task-10 call site (tests
+        # included) keeps working without a buzzer/store — a run just can't
+        # fall back past "audio only", and its tier changes aren't persisted.
+        self._buzzer = buzzer
+        self._store = store
         self._curve_cache: dict[str, Curve] = {}
         self._run: RoutineRun | None = None
         self._entered_step_ids: set[str] = set()
@@ -514,6 +534,13 @@ class RoutineEngine:
         self._previously_active_ids: set[str] = set()
         self._task: asyncio.Task[None] | None = None
         self._running = False
+        # Preflight's result for an occurrence that hasn't started its
+        # routine yet (rare — only when `pre_roll_s` is shorter than the
+        # T-5min preflight lead). Bounded and pruned like
+        # `app.py:IdempotencyStore` since entries are consumed by
+        # `start_routine` and otherwise just stale.
+        self._preflight_tiers: dict[tuple[str, str], FallbackTier] = {}
+        self._buzzer_firing = False
 
     @property
     def current_run(self) -> RoutineRun | None:
@@ -541,11 +568,20 @@ class RoutineEngine:
     # --- lifecycle -----------------------------------------------------
 
     async def start_routine(
-        self, routine: Routine, *, trigger_at: datetime | None = None
+        self,
+        routine: Routine,
+        *,
+        trigger_at: datetime | None = None,
+        alarm_id: str | None = None,
+        local_date: str | None = None,
     ) -> RoutineRun:
         """Start `routine`, cancelling and cleaning up any run already in
         progress (tasks/05-routine-engine.md: "starting another cancels the
-        first and runs its on_cancel")."""
+        first and runs its on_cancel"). `alarm_id`/`local_date` identify the
+        scheduler occurrence this run belongs to (only set for alarm-bound
+        runs — see `app.py:_start_bound_routine`), used to pick up any
+        preflight result already computed for it and to persist `path_used`
+        as the run's fallback tier degrades."""
         if routine.trigger.type == "alarm" and trigger_at is None:
             raise RoutineError(f"routine {routine.id!r} has an alarm trigger and needs trigger_at")
 
@@ -554,13 +590,40 @@ class RoutineEngine:
             await self._cancel_current(now)
 
         state = self._initial_state(routine, now, trigger_at)
-        run = RoutineRun(routine=routine, started_at=now, trigger_at=trigger_at, state=state)
+        initial_tier = FULL
+        if alarm_id is not None and local_date is not None:
+            initial_tier = self._preflight_tiers.pop((alarm_id, local_date), FULL)
+        run = RoutineRun(
+            routine=routine,
+            started_at=now,
+            trigger_at=trigger_at,
+            state=state,
+            alarm_id=alarm_id,
+            local_date=local_date,
+            fallback_tier=initial_tier,
+        )
         if state == RoutineState.ALARM:
             run.alarm_entered_at = now
         self._begin_run(run)
         await self._emit_transition(run, previous_state=None)
         await self.tick()
         return run
+
+    def apply_preflight_result(
+        self, alarm_id: str, local_date: str, tier: FallbackTier
+    ) -> None:
+        """Called by `app.py` when `core/preflight.py:run_preflight_checks`
+        finishes for this occurrence. If its routine is already running,
+        downgrade the live run now (never upgrade — see `worse_tier`);
+        otherwise stash the result for `start_routine` to pick up, which
+        happens when `pre_roll_s` is shorter than the preflight lead time."""
+        run = self._run
+        if run is not None and run.alarm_id == alarm_id and run.local_date == local_date:
+            self._set_fallback_tier(run, worse_tier(run.fallback_tier, tier))
+        else:
+            if len(self._preflight_tiers) > 64:
+                self._preflight_tiers.pop(next(iter(self._preflight_tiers)))
+            self._preflight_tiers[(alarm_id, local_date)] = tier
 
     def resume(self, run: RoutineRun) -> None:
         """Adopt an already-constructed `RoutineRun` after a restart. No
@@ -595,6 +658,7 @@ class RoutineEngine:
         run = self._run
         if run is None:
             return
+        await self._stop_buzzer()
         for window in self._active_windows(run, now):
             on_cancel = window.step.on_cancel
             if on_cancel is not None:
@@ -604,6 +668,84 @@ class RoutineEngine:
     def _active_windows(self, run: RoutineRun, now: datetime) -> list[StepWindow]:
         windows = compute_step_windows(run.routine, run.started_at, run.trigger_at)
         return [w for w in windows if w.is_active(now)]
+
+    # --- fallback chain (docs/10-reliability.md) --------------------------
+    # "light + audio -> audio only -> buzzer -> logged failure": every real
+    # hardware call the engine makes goes through `_guarded_light` /
+    # `_guarded_audio`, which skip the call entirely once its device has
+    # already been given up on for this run (no repeated failing calls
+    # every tick) and downgrade `run.fallback_tier` — one-directional,
+    # never back up — the first time that device actually raises
+    # `DeviceUnreachable`. The buzzer only ever engages once tier ==
+    # BUZZER, and only while the run is actually in ALARM (docs/10's
+    # failure matrix: "buzzer fires at alarm time", not during a ramp).
+
+    async def _guarded(
+        self,
+        device: str,
+        *,
+        tier_gate: tuple[FallbackTier, ...],
+        degrade_to: FallbackTier,
+        action: Callable[[], Awaitable[None]],
+    ) -> None:
+        run = self._run
+        if run is None or run.fallback_tier not in tier_gate:
+            return
+        try:
+            await action()
+        except DeviceUnreachable:
+            await self._degrade(run, degrade_to, device)
+
+    async def _guarded_light(self, action: Callable[[], Awaitable[None]]) -> None:
+        await self._guarded("light", tier_gate=(FULL,), degrade_to=AUDIO_ONLY, action=action)
+
+    async def _guarded_audio(self, action: Callable[[], Awaitable[None]]) -> None:
+        await self._guarded(
+            "audio", tier_gate=(FULL, AUDIO_ONLY), degrade_to=BUZZER, action=action
+        )
+
+    async def _degrade(self, run: RoutineRun, tier: FallbackTier, device: str) -> None:
+        new_tier = worse_tier(run.fallback_tier, tier)
+        if new_tier == run.fallback_tier:
+            return
+        run.fallback_tier = new_tier
+        await self._emit(
+            EventType.DEVICE_UNREACHABLE,
+            {"device": device, "routine_id": run.routine.id, "fallback_tier": new_tier},
+        )
+
+    def _set_fallback_tier(self, run: RoutineRun, tier: FallbackTier) -> None:
+        run.fallback_tier = tier
+
+    async def _persist_path_used(self, run: RoutineRun) -> None:
+        """Idempotent, called every tick a run is in ALARM (see `tick()`) —
+        self-healing against the race where the scheduler hasn't reserved
+        the occurrence row yet when this first runs (an UPDATE against a
+        not-yet-existing row is a harmless no-op; the next tick, a few
+        seconds later, tries again)."""
+        if self._store is None or run.alarm_id is None or run.local_date is None:
+            return
+        await self._store.update_occurrence_path_used(
+            run.alarm_id, run.local_date, run.fallback_tier
+        )
+
+    async def _maybe_fire_buzzer(self, run: RoutineRun) -> None:
+        if run.state != RoutineState.ALARM or run.fallback_tier != BUZZER:
+            return
+        if self._buzzer_firing or self._buzzer is None:
+            return
+        try:
+            await self._buzzer.fire()
+            self._buzzer_firing = True
+        except DeviceUnreachable:
+            await self._degrade(run, FAILED, "buzzer")
+
+    async def _stop_buzzer(self) -> None:
+        if not self._buzzer_firing or self._buzzer is None:
+            return
+        self._buzzer_firing = False
+        with contextlib.suppress(DeviceUnreachable):
+            await self._buzzer.stop()
 
     # --- ticking ---------------------------------------------------------
 
@@ -632,6 +774,10 @@ class RoutineEngine:
 
         if run.state in (RoutineState.IDLE, RoutineState.AWAKE):
             return
+
+        if run.state == RoutineState.ALARM:
+            await self._maybe_fire_buzzer(run)
+            await self._persist_path_used(run)
 
         active = self._active_windows(run, now)
         if active:
@@ -675,7 +821,7 @@ class RoutineEngine:
             self._light.capabilities.min_brightness,
         )
         state = color_at(curve, self._light, final_curve_t, brightness)
-        await self._light.apply(state, transition_ms=1000)
+        await self._guarded_light(lambda: self._light.apply(state, transition_ms=1000))
 
     def _recompute_state(self, run: RoutineRun, now: datetime) -> RoutineState:
         state = run.state
@@ -728,22 +874,22 @@ class RoutineEngine:
                 self._light.capabilities.min_brightness,
             )
             state = color_at(curve, self._light, curve_t, brightness)
-            await self._light.apply(state, transition_ms=self._transition_ms(light))
+            transition = self._transition_ms(light)
+            await self._guarded_light(lambda: self._light.apply(state, transition_ms=transition))
             return
         if not first_tick:
             return
         if light.off:
-            await self._light.apply(off_state())
+            await self._guarded_light(lambda: self._light.apply(off_state()))
         elif light.brightness is not None or light.cct is not None:
-            await self._light.apply(
-                LightState(
-                    on=True,
-                    brightness=light.brightness if light.brightness is not None else 1.0,
-                    cct=light.cct,
-                    rgb=None,
-                ),
-                transition_ms=self._transition_ms(light),
+            state = LightState(
+                on=True,
+                brightness=light.brightness if light.brightness is not None else 1.0,
+                cct=light.cct,
+                rgb=None,
             )
+            transition = self._transition_ms(light)
+            await self._guarded_light(lambda: self._light.apply(state, transition_ms=transition))
 
     def _transition_ms(self, light: LightBlock) -> int:
         if light.transition is not None:
@@ -763,36 +909,39 @@ class RoutineEngine:
         if light is None or light.hold:
             return
         if light.off:
-            await self._light.apply(off_state())
+            await self._guarded_light(lambda: self._light.apply(off_state()))
         elif light.brightness is not None or light.cct is not None:
-            await self._light.apply(
-                LightState(
-                    on=True,
-                    brightness=light.brightness if light.brightness is not None else 1.0,
-                    cct=light.cct,
-                    rgb=None,
-                )
+            state = LightState(
+                on=True,
+                brightness=light.brightness if light.brightness is not None else 1.0,
+                cct=light.cct,
+                rgb=None,
             )
+            await self._guarded_light(lambda: self._light.apply(state))
 
     async def _apply_audio_action(self, audio: AudioBlock | None) -> None:
         if audio is None:
             return
         if audio.stop:
-            await self._audio.stop()
+            await self._guarded_audio(lambda: self._audio.stop())
             return
         if audio.source is not None:
             source = _parse_audio_source(audio.source)
             initial_gain = audio.gain_db if audio.gain_db is not None else _DEFAULT_INITIAL_GAIN_DB
             if audio.fade_in is not None:
-                await self._audio.play(source, gain_db=_SILENT_FLOOR_DB)
-                await self._audio.ramp_gain(
-                    to_db=initial_gain, over_s=audio.fade_in.total_seconds()
+                fade_in_s = audio.fade_in.total_seconds()
+                await self._guarded_audio(
+                    lambda: self._audio.play(source, gain_db=_SILENT_FLOOR_DB)
+                )
+                await self._guarded_audio(
+                    lambda: self._audio.ramp_gain(to_db=initial_gain, over_s=fade_in_s)
                 )
             else:
-                await self._audio.play(source, gain_db=initial_gain)
+                await self._guarded_audio(lambda: self._audio.play(source, gain_db=initial_gain))
             if audio.ramp_to_db is not None and audio.over is not None:
-                await self._audio.ramp_gain(
-                    to_db=audio.ramp_to_db, over_s=audio.over.total_seconds()
+                ramp_to_db, over_s = audio.ramp_to_db, audio.over.total_seconds()
+                await self._guarded_audio(
+                    lambda: self._audio.ramp_gain(to_db=ramp_to_db, over_s=over_s)
                 )
 
     async def _apply_sleep_timer(self, step: Step, window: StepWindow, now: datetime) -> None:
@@ -803,10 +952,13 @@ class RoutineEngine:
         fade_out = step.audio.fade_out or timedelta(0)
         if elapsed >= step.audio.sleep_timer + fade_out:
             self._sleep_timer_fired.add(step.id)
-            await self._audio.stop()
+            await self._guarded_audio(lambda: self._audio.stop())
         elif elapsed >= step.audio.sleep_timer:
             self._sleep_timer_fired.add(step.id)
-            await self._audio.ramp_gain(to_db=_SILENT_FLOOR_DB, over_s=fade_out.total_seconds())
+            fade_out_s = fade_out.total_seconds()
+            await self._guarded_audio(
+                lambda: self._audio.ramp_gain(to_db=_SILENT_FLOOR_DB, over_s=fade_out_s)
+            )
 
     async def _maybe_escalate(
         self, run: RoutineRun, active: list[StepWindow], now: datetime
@@ -829,13 +981,13 @@ class RoutineEngine:
             ),
             _DEFAULT_INITIAL_GAIN_DB,
         )
-        await self._audio.ramp_gain(to_db=ceiling + _ESCALATION_STEP_DB, over_s=1.0)
+        target = ceiling + _ESCALATION_STEP_DB
+        await self._guarded_audio(lambda: self._audio.ramp_gain(to_db=target, over_s=1.0))
 
     async def _force_escalate(self, run: RoutineRun) -> None:
         run.escalated = True
-        await self._audio.ramp_gain(
-            to_db=_DEFAULT_INITIAL_GAIN_DB + 2 * _ESCALATION_STEP_DB, over_s=1.0
-        )
+        target = _DEFAULT_INITIAL_GAIN_DB + 2 * _ESCALATION_STEP_DB
+        await self._guarded_audio(lambda: self._audio.ramp_gain(to_db=target, over_s=1.0))
 
     # --- user actions ------------------------------------------------------
 
@@ -863,6 +1015,7 @@ class RoutineEngine:
         previous = run.state
         run.snooze_until = now + snooze_cfg.duration
         run.state = RoutineState.SNOOZE
+        await self._stop_buzzer()
         await self._apply_light_action(snooze_cfg.light)
         await self._apply_audio_action(snooze_cfg.audio)
         await self._emit(
@@ -876,7 +1029,8 @@ class RoutineEngine:
         if run.state not in (RoutineState.ALARM, RoutineState.SNOOZE, RoutineState.SUNRISE):
             raise RoutineError(f"cannot dismiss while in state {run.state}")
         previous = run.state
-        await self._audio.stop()
+        await self._guarded_audio(lambda: self._audio.stop())
+        await self._stop_buzzer()
         run.state = RoutineState.AWAKE
         await self._emit_transition(run, previous)
 

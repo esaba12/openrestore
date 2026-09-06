@@ -1,0 +1,21 @@
+[Unit]
+Description=OpenRestore sleep clock
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/opt/openrestore/venv/bin/openrestore serve
+Restart=always
+RestartSec=2
+WatchdogSec=30
+User=openrestore
+SupplementaryGroups=gpio i2c audio
+StateDirectory=openrestore
+RuntimeDirectory=openrestore
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/openrestore
+
+[Install]
+WantedBy=multi-user.target

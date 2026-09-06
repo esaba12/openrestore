@@ -350,3 +350,37 @@ async def test_skip_next_skips_one_occurrence_and_clears(tmp_path: Path) -> None
     finally:
         await scheduler.stop()
         await store.close()
+
+
+def _preflight_due(events: list[Event]) -> list[Event]:
+    return [e for e in events if e.type == EventType.PREFLIGHT_DUE]
+
+
+async def test_preflight_due_fires_exactly_5min_before_alarm_and_once(tmp_path: Path) -> None:
+    fire_at = datetime(2024, 6, 3, 7, 0, tzinfo=ZoneInfo(NY))  # Monday
+    scheduler, clock, store, events = await _make_scheduler(
+        tmp_path / "db.sqlite", fire_at - timedelta(minutes=10)
+    )
+    await scheduler.upsert(_alarm(hour=7, minute=0, days={1}))
+    await scheduler.start()
+    await scheduler.stop()
+    try:
+        assert _preflight_due(events) == []  # 10 min out — too early
+
+        clock.advance(4 * 60)  # now 6 min out
+        await scheduler.tick()
+        assert _preflight_due(events) == []
+
+        clock.advance(90)  # now 4.5 min out — past the T-5min mark
+        await scheduler.tick()
+        due = _preflight_due(events)
+        assert len(due) == 1
+        assert due[0].payload["alarm_id"] == "a1"
+        assert due[0].payload["fire_at"] == fire_at.isoformat()
+
+        clock.advance(60)
+        await scheduler.tick()
+        assert len(_preflight_due(events)) == 1  # not re-emitted on later ticks
+    finally:
+        await scheduler.stop()
+        await store.close()

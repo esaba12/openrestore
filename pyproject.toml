@@ -27,6 +27,12 @@ dependencies = [
     "pyyaml",
     "structlog",
     "aiosqlite",
+    # GPIO buzzer driver (docs/10-reliability.md's last-resort fallback).
+    # Pure Python, no compiler needed; only actually touches hardware when
+    # `GpioBuzzer` constructs a `gpiozero.Buzzer`, which is lazily imported
+    # inside the driver (docs/00-overview.md rule 3) — importing this
+    # package itself is safe on any host. User approved (task 10).
+    "gpiozero",
 ]
 
 [project.optional-dependencies]
@@ -72,3 +78,8 @@ select = ["E", "F", "I", "UP", "B"]
 python_version = "3.11"
 strict = true
 warn_unused_configs = true
+# core/config.py's aliased fields (`in_` aliased to the reserved word `in`,
+# docs/11's GPIO button schema) need this to type-check correctly under
+# `populate_by_name` — ships inside the already-installed `pydantic`
+# package, no new dependency.
+plugins = ["pydantic.mypy"]

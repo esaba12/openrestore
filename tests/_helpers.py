@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from openrestore.app import AppContext, build_context, create_app
 from openrestore.core.clock import FakeClock
 from openrestore.drivers.audio.mock import MockAudioOutput
+from openrestore.drivers.buzzer.mock import MockBuzzer
 from openrestore.drivers.light.mock import MockLight
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -41,10 +42,12 @@ async def build_test_context(
     clock = FakeClock(start) if start is not None else FakeClock()
     light = MockLight(clock)
     audio = MockAudioOutput(clock)
+    buzzer = MockBuzzer(clock)
     ctx = await build_context(
         clock=clock,
         light=light,
         audio=audio,
+        buzzer=buzzer,
         db_path=db_path,
         routines_dir=routines_dir or ROUTINES_DIR,
         curves_dir=CURVES_DIR,

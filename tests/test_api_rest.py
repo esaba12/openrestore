@@ -52,7 +52,33 @@ async def test_get_health() -> None:
     with TestClient(app) as client:
         response = client.get("/api/health")
         assert response.status_code == 200
-        assert response.json()["status"] == "ok"
+        body = response.json()
+        assert body["status"] == "ok"
+        assert body["degraded_since"] is None
+        for device in ("clock", "light", "audio", "buzzer", "storage", "power", "puck"):
+            assert device in body["checks"]
+        assert body["checks"]["light"]["ok"] is True
+        assert body["checks"]["light"]["id"] == ctx.light.id
+
+
+async def test_get_health_reports_degraded_since_once_a_check_fails() -> None:
+    ctx, clock = await build_test_context()
+    ctx.light.set_reachable(False)  # type: ignore[attr-defined]
+    app = build_test_app(ctx)
+    with TestClient(app) as client:
+        first = client.get("/api/health").json()
+        assert first["status"] == "degraded"
+        assert first["checks"]["light"]["ok"] is False
+        assert first["degraded_since"] is not None
+
+        clock.advance(60)
+        second = client.get("/api/health").json()
+        assert second["degraded_since"] == first["degraded_since"]  # doesn't reset on every poll
+
+        ctx.light.set_reachable(True)  # type: ignore[attr-defined]
+        recovered = client.get("/api/health").json()
+        assert recovered["status"] == "ok"
+        assert recovered["degraded_since"] is None
 
 
 # --- alarm CRUD ------------------------------------------------------------

@@ -32,6 +32,11 @@ _DST_GAP_SEARCH_MINUTES = 180
 # non-empty.
 _RECURRENCE_HORIZON_DAYS = 8
 
+# docs/10-reliability.md "Preflight (T-5 minutes)" — fixed lead time before
+# `fire_dt`, independent of an alarm's own `pre_roll_s` (the sunrise ramp's
+# lead time, which is usually much longer and unrelated to this check).
+_PREFLIGHT_LEAD_S = 300
+
 
 @dataclass(slots=True)
 class Alarm:
@@ -186,6 +191,7 @@ class Scheduler:
         self._occurrences: set[tuple[str, str]] = set()
         self._one_shot_resolved_ids: set[str] = set()
         self._ramp_started: set[tuple[str, str]] = set()
+        self._preflight_due: set[tuple[str, str]] = set()
         self._task: asyncio.Task[None] | None = None
         self._running = False
 
@@ -276,6 +282,18 @@ class Scheduler:
                 continue
 
             fire_dt = resolve_local_time(day, alarm.time, tz)
+            preflight_dt = fire_dt - timedelta(seconds=_PREFLIGHT_LEAD_S)
+            if now >= preflight_dt and key not in self._preflight_due:
+                self._preflight_due.add(key)
+                await self._emit(
+                    EventType.PREFLIGHT_DUE,
+                    {
+                        "alarm_id": alarm.id,
+                        "local_date": day.isoformat(),
+                        "routine_id": alarm.routine_id,
+                        "fire_at": fire_dt.isoformat(),
+                    },
+                )
             ramp_start_dt = fire_dt - timedelta(seconds=alarm.pre_roll_s)
             if now >= ramp_start_dt and key not in self._ramp_started:
                 self._ramp_started.add(key)
