@@ -33,41 +33,47 @@ system run — and be tested — with no bulb, no speaker, and no Pi.
 
 ```mermaid
 flowchart TD
-    subgraph clients [" "]
-        WEB["Web UI / PWA<br/><code>web/</code>"]
-        MQ["MQTT client"]
-    end
+    WEB["Web UI / PWA (web/)"]
+    MQ["MQTT client"]
 
-    subgraph api ["api/ — transport"]
+    subgraph api["api/ - transport"]
         REST["rest.py"]
         WS["ws.py"]
         MQTT["mqtt.py"]
         AUTH["auth.py"]
     end
 
-    subgraph core ["core/ — logic, no I/O"]
-        SCHED["scheduler.py<br/><i>recurrence, DST, drift</i>"]
-        SUN["sunrise.py + curves.py<br/><i>pure interpolation</i>"]
-        STATE["state.py<br/><i>authoritative state</i>"]
-        PRE["preflight.py + health.py<br/><i>T-5min checks</i>"]
-        STORE[("store.py<br/>SQLite WAL")]
+    subgraph core["core/ - logic, no I/O"]
+        SCHED["scheduler.py: recurrence, DST, drift"]
+        SUN["sunrise.py + curves.py: pure interpolation"]
+        STATE["state.py: authoritative state"]
+        PRE["preflight.py + health.py: T-5min checks"]
+        STORE[("store.py: SQLite WAL")]
     end
 
-    subgraph drivers ["drivers/ — base + mock + real"]
-        LIGHT["light/ → lifx | mock"]
-        AUDIO["audio/ → mpv | mock"]
-        BUZZ["buzzer/ → gpio | mock"]
-        INPUT["input/ → mock"]
+    subgraph drivers["drivers/ - base + mock + real"]
+        LIGHT["light: lifx or mock"]
+        AUDIO["audio: mpv or mock"]
+        BUZZ["buzzer: gpio or mock"]
+        INPUT["input: mock"]
     end
 
-    WEB --> REST & WS
+    WEB --> REST
+    WEB --> WS
     MQ --> MQTT
-    REST & WS & MQTT --> AUTH --> STATE
-    SCHED --> SUN --> LIGHT
-    SCHED --> AUDIO & BUZZ
-    STATE <--> STORE
-    PRE --> LIGHT & AUDIO
+    REST --> AUTH
+    WS --> AUTH
+    MQTT --> AUTH
+    AUTH --> STATE
+    STATE --> SCHED
+    SCHED --> SUN
+    SUN --> LIGHT
+    SCHED --> AUDIO
+    SCHED --> BUZZ
+    PRE --> LIGHT
+    PRE --> AUDIO
     INPUT --> STATE
+    STATE --> STORE
 ```
 
 ## Run it locally
