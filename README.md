@@ -10,26 +10,26 @@ cloud, no subscription.
 
 ![Sunrise curve](docs/media/sunrise-visualizer.png)
 
-*The sunrise curve, rendered by `tools/sunrise-visualizer.html` — open it in a browser to
+*The sunrise curve, rendered by `tools/sunrise-visualizer.html`. Open it in a browser to
 scrub through any curve. No hardware needed.*
 
 ## What it does
 
-- **Sunrise alarm** — drives brightness and color temperature along a configurable curve
+- **Sunrise alarm**: drives brightness and color temperature along a configurable curve
   over a wake window, so the light ramps instead of snapping on.
-- **Wind-down routines** — declarative YAML (`routines/winddown.yaml`) for the reverse:
+- **Wind-down routines**: declarative YAML (`routines/winddown.yaml`) for the reverse:
   dimming and warming toward sleep.
-- **Sound machine** — a local sound library with its own manifest and credits, played
+- **Sound machine**: a local sound library with its own manifest and credits, played
   through `mpv`.
-- **Runs entirely on your LAN** — REST, WebSocket, and MQTT interfaces, plus a web UI.
+- **Runs entirely on your LAN**: REST, WebSocket, and MQTT interfaces, plus a web UI.
   Nothing phones home, and there's no account to make.
-- **Survives the things that actually break an alarm** — DST transitions, restarts,
+- **Survives the things that actually break an alarm**: DST transitions, restarts,
   an unreachable bulb, and a dead network all have defined behavior.
 
 ## Architecture
 
 Three layers, with hardware access behind a driver interface. That's what lets the whole
-system run — and be tested — with no bulb, no speaker, and no Pi.
+system run (and be tested) with no bulb, no speaker, and no Pi.
 
 ```mermaid
 flowchart TD
@@ -78,7 +78,7 @@ flowchart TD
 
 ## Run it locally
 
-No hardware required — the mock drivers implement the same interfaces as the real ones.
+No hardware required: the mock drivers implement the same interfaces as the real ones.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -88,7 +88,7 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 Browse to `http://localhost:8080`.
 
 With a real LIFX bulb, swap `--mock-light` for `--lifx-mac <mac>` (or `--lifx-ip` to skip
-discovery). A `config.yaml` can set all of this instead of flags — pass `--config
+discovery). A `config.yaml` can set all of this instead of flags. Pass `--config
 path/to/config.yaml`; the schema is in `docs/11-config-and-onboarding.md`.
 
 ```bash
@@ -98,7 +98,7 @@ make check      # ruff + mypy + pytest, the same three CI runs
 ## Notable decisions
 
 **Every driver is an interface with a mock beside it.** `drivers/light/base.py` defines
-the contract; `lifx.py` and `mock.py` both implement it. This isn't ceremony — it's the
+the contract; `lifx.py` and `mock.py` both implement it. This isn't ceremony. It's the
 only reason a project about a physical lamp has 27 test files and a CI pipeline that runs
 on a machine with no lamp attached.
 
@@ -106,7 +106,7 @@ on a machine with no lamp attached.
 assertions against *any* light implementation, so a second bulb vendor has a pass/fail bar
 to meet rather than a vague "should behave like LIFX."
 
-**Wall clock is truth — nothing sleeps until an event.** Every timed component recomputes
+**Wall clock is truth: nothing sleeps until an event.** Every timed component recomputes
 its position from `datetime.now(tz)` on each tick and at startup, which makes restarts,
 clock steps, and DST transitions non-events rather than special cases. Restart at minute 17
 of a 30-minute sunrise and it resumes at minute 17. Every timed component takes a `Clock`
@@ -114,17 +114,17 @@ dependency, so tests inject a fake one and never call `sleep()`.
 
 **It refuses to fire on a clock it doesn't trust.** If neither NTP nor an RTC has supplied
 a time this boot, the daemon reports degraded health and declines to fire rather than
-guessing — a 3am alarm is worse than a missed one.
+guessing. A 3am alarm is worse than a missed one.
 
 **Failure has a defined path, not a stack trace.** `preflight.py` runs checks five minutes
 before an alarm fires, and `test_fallback.py` covers what happens when the bulb is
-unreachable at T-0 — the buzzer still goes off. An alarm that silently doesn't fire is
+unreachable at T-0: the buzzer still goes off. An alarm that silently doesn't fire is
 worse than a loud one.
 
 **Core is pure; I/O lives at the edges.** `curves.py` is pure interpolation, `sunrise.py`
 turns a curve into `Light.apply()` calls, and neither touches a socket. State persists to
 SQLite in WAL mode so a mid-write power cut doesn't corrupt the alarm table. No vendor
-concept — no `hsbk`, no `mirek`, no `dimming` — is allowed above the driver layer.
+concept (no `hsbk`, no `mirek`, no `dimming`) is allowed above the driver layer.
 
 **The deployment target picked the dependencies.** It runs on a Raspberry Pi Zero 2 W with
 no compiler, so nothing ships without a prebuilt arm64 wheel, and GPIO/I²C/ALSA imports
@@ -136,7 +136,7 @@ between a daemon that starts on any host and one that only starts on the author'
 All ten build tasks are code-complete and pass `pytest` / `ruff` / `mypy --strict` against
 the mock drivers. **The two hardware-dependent tasks are not yet verified on real
 hardware:** task 09 (LIFX driver) needs a physical bulb, and task 10 (packaging & deploy)
-needs a real Pi. `deploy/` — `install.sh`, the systemd unit, the Dockerfile — is written
+needs a real Pi. `deploy/` (`install.sh`, the systemd unit, the Dockerfile) is written
 from spec and has not been run end-to-end.
 
 `PROGRESS.md` has the task-by-task breakdown: what's verified, what's hardware-blocked, and
