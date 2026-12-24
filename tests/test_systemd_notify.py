@@ -52,3 +52,25 @@ def test_watchdog_interval_is_none_without_the_env_var(monkeypatch: pytest.Monke
 def test_watchdog_interval_is_none_on_garbage_input(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WATCHDOG_USEC", "not-a-number")
     assert watchdog_interval_s() is None
+
+
+def test_notify_swallows_a_dead_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A stale NOTIFY_SOCKET (systemd gone) must never take the alarm clock down.
+    monkeypatch.setenv("NOTIFY_SOCKET", str(Path(tempfile.gettempdir()) / "ort-no-such.sock"))
+    notify("READY=1")  # must not raise
+
+
+async def test_watchdog_loop_pings_until_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from openrestore.core import systemd_notify
+
+    pings: list[str] = []
+    monkeypatch.setattr(systemd_notify, "notify", pings.append)
+    task = asyncio.create_task(systemd_notify.watchdog_loop(0.01))
+    await asyncio.sleep(0.08)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(pings) >= 2
+    assert set(pings) == {"WATCHDOG=1"}
